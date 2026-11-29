@@ -625,6 +625,7 @@ async function scrapeBice(session: BrowserSession, options: ScraperOptions): Pro
 
   // ── Credit card movements ─────────────────────────────────────
   let creditCards: CreditCardBalance[] | undefined;
+  const cardMovements: BankMovement[] = [];
   debugLog.push("TC: Starting credit card extraction...");
   progress("Extrayendo movimientos de tarjeta de crédito...");
 
@@ -651,7 +652,7 @@ async function scrapeBice(session: BrowserSession, options: ScraperOptions): Pro
     // Extract unbilled movements (default tab: "Movimientos no facturados")
     const unbilled = await extractTcMovementsFromPage(activePage, MOVEMENT_SOURCE.credit_card_unbilled);
     debugLog.push(`TC: Unbilled movements: ${unbilled.length}`);
-    movements.push(...unbilled);
+    cardMovements.push(...unbilled);
 
     // Extract billed movements if BICE_MONTHS is set
     const tcMonths = Math.min(Math.max(parseInt(process.env.BICE_MONTHS || "0", 10) || 0, 0), 11);
@@ -672,7 +673,7 @@ async function scrapeBice(session: BrowserSession, options: ScraperOptions): Pro
           await delay(2000);
           const billed = await extractTcMovementsFromPage(activePage, MOVEMENT_SOURCE.credit_card_billed);
           debugLog.push(`TC: Billed period ${i + 1}: ${billed.length} movements`);
-          movements.push(...billed);
+          cardMovements.push(...billed);
         }
       }
     }
@@ -680,14 +681,21 @@ async function scrapeBice(session: BrowserSession, options: ScraperOptions): Pro
     debugLog.push("TC: Could not navigate to credit card section");
   }
 
-  const finalMovements = deduplicateMovements(movements);
-  debugLog.push(`  Final total: ${finalMovements.length} movements (${deduplicated.length} account + ${finalMovements.length - deduplicated.length} TC)`);
-  progress(`Listo — ${finalMovements.length} movimientos totales`);
+  const finalCardMovements = deduplicateMovements(cardMovements);
+  if (finalCardMovements.length > 0) {
+    if (creditCards && creditCards.length > 0) {
+      creditCards[0].movements = finalCardMovements;
+    } else {
+      creditCards = [{ label: "Tarjeta de Crédito BICE", movements: finalCardMovements }];
+    }
+  }
+  debugLog.push(`  Final total: ${deduplicated.length} account + ${finalCardMovements.length} TC movements`);
+  progress(`Listo — ${deduplicated.length + finalCardMovements.length} movimientos totales`);
 
   await doSave(activePage, "07-final");
   const ss = doScreenshots ? (await activePage.screenshot({ encoding: "base64", fullPage: true })) as string : undefined;
 
-  return { success: true, bank, accounts: [{ balance: balance || undefined, movements: finalMovements }], creditCards: creditCards, screenshot: ss, debug: debugLog.join("\n") };
+  return { success: true, bank, accounts: [{ balance: balance || undefined, movements: deduplicated }], creditCards: creditCards, screenshot: ss, debug: debugLog.join("\n") };
 }
 
 // ─── Export ──────────────────────────────────────────────────────

@@ -1,5 +1,5 @@
 import type { Frame, Page } from "puppeteer-core";
-import type { BankMovement, BankScraper, ScrapeResult, ScraperOptions } from "../types.js";
+import type { BankMovement, BankScraper, CreditCardBalance, ScrapeResult, ScraperOptions } from "../types.js";
 import { closePopups, delay, deduplicateMovements } from "../utils.js";
 import { runScraper } from "../infrastructure/scraper-runner.js";
 import type { BrowserSession } from "../infrastructure/browser.js";
@@ -180,7 +180,8 @@ async function scrapeEdwards(session: BrowserSession, options: ScraperOptions): 
   let movements = await edwardsPaginate(page, extractAccountMovements, debugLog);
   movements = deduplicateMovements(movements);
 
-  // 7b. Credit card movements
+  // 7b. Credit card movements (kept apart from account movements)
+  let cardMovements: BankMovement[] = [];
   debugLog.push("7b. Navigating to Tarjetas de Crédito...");
   progress("Navegando a tarjeta de crédito...");
   const baseUrl = page.url().split("#")[0];
@@ -204,19 +205,22 @@ async function scrapeEdwards(session: BrowserSession, options: ScraperOptions): 
   if (tcClicked) {
     if (await clickTcTab(page, "movimientos por facturar")) {
       const tcPorFact = await edwardsPaginate(page, (p) => extractCreditCardMovements(p, "unbilled"), debugLog);
-      movements.push(...tcPorFact);
+      cardMovements.push(...tcPorFact);
       debugLog.push(`  TC por facturar: ${tcPorFact.length}`);
     }
     if (await clickTcTab(page, "movimientos facturados")) {
       const tcFact = await edwardsPaginate(page, (p) => extractCreditCardMovements(p, "billed"), debugLog);
-      movements.push(...tcFact);
+      cardMovements.push(...tcFact);
       debugLog.push(`  TC facturados: ${tcFact.length}`);
     }
-    movements = deduplicateMovements(movements);
+    cardMovements = deduplicateMovements(cardMovements);
   }
 
-  debugLog.push(`8. Extracted ${movements.length} movements`);
-  progress(`Listo — ${movements.length} movimientos totales`);
+  const creditCards: CreditCardBalance[] | undefined =
+    cardMovements.length > 0 ? [{ label: "Tarjeta de Crédito Edwards", movements: cardMovements }] : undefined;
+
+  debugLog.push(`8. Extracted ${movements.length} account + ${cardMovements.length} TC movements`);
+  progress(`Listo — ${movements.length + cardMovements.length} movimientos totales`);
 
   let balance: number | undefined;
   const withBalance = movements.find((m) => m.balance > 0);
@@ -226,7 +230,7 @@ async function scrapeEdwards(session: BrowserSession, options: ScraperOptions): 
   await doSave(page, "04-final");
   const ss = doScreenshots ? (await page.screenshot({ encoding: "base64", fullPage: true })) as string : undefined;
 
-  return { success: true, bank, accounts: [{ balance: balance || undefined, movements }], screenshot: ss, debug: debugLog.join("\n") };
+  return { success: true, bank, accounts: [{ balance: balance || undefined, movements }], creditCards, screenshot: ss, debug: debugLog.join("\n") };
 }
 
 // ─── Export ──────────────────────────────────────────────────────
