@@ -5,6 +5,7 @@ import {
   normalizeSantanderCheckingApiMovements,
   normalizeSantanderUnbilledApiMovements,
   normalizeSantanderBilledApiMovements,
+  buildSantanderCreditCards,
 } from "./santander.js";
 
 // ─── isSaldoInicial ──────────────────────────────────────────────
@@ -337,5 +338,94 @@ describe("normalizeSantanderBilledApiMovements", () => {
   it("skips captures with missing nested path", () => {
     expect(normalizeSantanderBilledApiMovements([{}])).toEqual([]);
     expect(normalizeSantanderBilledApiMovements([{ DATA: {} }])).toEqual([]);
+  });
+});
+
+// ─── buildSantanderCreditCards ───────────────────────────────────
+
+describe("buildSantanderCreditCards", () => {
+  const products = (entries: object[]) => ({
+    DATA: { OUTPUT: { MATRICES: { MATRIZCAPTACIONES: { e1: entries } } } },
+  });
+  const tcEntry = (overrides: object = {}) => ({
+    PRODUCTO: "80",
+    GLOSACORTA: "WORLDMEMBER VISA",
+    NUMEROPAN: "4111111111111234",
+    CUPO: "000000000100000000",
+    MONTODISPONIBLE: "000000000075000000",
+    MONTOUTILIZADO: "000000000025000000",
+    CODIGOMONEDA: "CLP",
+    AGRUPACIONCOMERCIAL: "TCR",
+    ...overrides,
+  });
+  const cardList = (cards: object[]) => ({ output: cards });
+
+  it("returns empty array when nothing was captured", () => {
+    expect(buildSantanderCreditCards([], [])).toEqual([]);
+  });
+
+  it("uses the commercial name from the card list and the last 4 digits", () => {
+    const result = buildSantanderCreditCards(
+      [products([tcEntry()])],
+      [cardList([{ debitOrCreditCard: "C", cardNumber: "411111#111111234", productComment: "WorldMember Visa LATAM Pass" }])],
+    );
+    expect(result).toHaveLength(1);
+    expect(result[0].label).toBe("WorldMember Visa LATAM Pass ****1234");
+  });
+
+  it("falls back to GLOSACORTA in title case when the card list is missing", () => {
+    const result = buildSantanderCreditCards([products([tcEntry()])], []);
+    expect(result[0].label).toBe("Worldmember Visa ****1234");
+  });
+
+  it("parses national limits from centavos", () => {
+    const result = buildSantanderCreditCards([products([tcEntry()])], []);
+    expect(result[0].national).toEqual({ used: 250000, available: 750000, total: 1000000 });
+  });
+
+  it("adds international limits only when the USD limit is positive", () => {
+    const withUsd = buildSantanderCreditCards(
+      [products([tcEntry(), tcEntry({ CODIGOMONEDA: "USD", CUPO: "000000000000200000", MONTODISPONIBLE: "000000000000150000", MONTOUTILIZADO: "000000000000050000" })])],
+      [],
+    );
+    expect(withUsd[0].international).toEqual({ used: 500, available: 1500, total: 2000, currency: "USD" });
+
+    const zeroUsd = buildSantanderCreditCards(
+      [products([tcEntry(), tcEntry({ CODIGOMONEDA: "USD", CUPO: "0", MONTODISPONIBLE: "0", MONTOUTILIZADO: "0" })])],
+      [],
+    );
+    expect(zeroUsd[0].international).toBeUndefined();
+  });
+
+  it("ignores products that are not credit cards", () => {
+    const result = buildSantanderCreditCards(
+      [products([{ PRODUCTO: "00", GLOSACORTA: "CTA CTE", NUMEROPAN: "0000000000000000", AGRUPACIONCOMERCIAL: "CCC" }])],
+      [],
+    );
+    expect(result).toEqual([]);
+  });
+
+  it("creates one card per distinct PAN", () => {
+    const result = buildSantanderCreditCards(
+      [products([tcEntry(), tcEntry({ NUMEROPAN: "5500000000005678", GLOSACORTA: "MASTERCARD BLACK" })])],
+      [],
+    );
+    expect(result.map((c) => c.label)).toEqual(["Worldmember Visa ****1234", "Mastercard Black ****5678"]);
+  });
+
+  it("ignores debit cards in the card list", () => {
+    const result = buildSantanderCreditCards(
+      [],
+      [cardList([{ debitOrCreditCard: "D", cardNumber: "4000000000009999", productComment: "Debito" }])],
+    );
+    expect(result).toEqual([]);
+  });
+
+  it("uses cards from the card list when the product summary is missing", () => {
+    const result = buildSantanderCreditCards(
+      [],
+      [cardList([{ debitOrCreditCard: "C", cardNumber: "411111#111111234", productComment: "WorldMember Visa LATAM Pass" }])],
+    );
+    expect(result).toEqual([{ label: "WorldMember Visa LATAM Pass ****1234" }]);
   });
 });
