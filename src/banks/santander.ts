@@ -1,5 +1,5 @@
 import type { Frame, Page } from "puppeteer-core";
-import type { BankMovement, BankScraper, ScrapeResult, ScraperOptions } from "../types.js";
+import type { BankMovement, BankScraper, CreditCardBalance, ScrapeResult, ScraperOptions } from "../types.js";
 import { MOVEMENT_SOURCE } from "../types.js";
 import { deduplicateMovements, closePopups, delay, normalizeDate, parseChileanAmount } from "../utils.js";
 import { createInterceptor } from "../intercept.js";
@@ -478,7 +478,8 @@ async function scrapeSantander(
   }
   movements = deduplicateMovements(movements);
 
-  // 7b. Credit card movements
+  // 7b. Credit card movements (kept apart from account movements, like the other banks)
+  let cardMovements: BankMovement[] = [];
   debugLog.push("7b. Navigating to credit card movements...");
   progress("Extrayendo movimientos de tarjeta de crédito...");
   const tcReady = await navigateToCreditCardSection(page, debugLog);
@@ -487,12 +488,12 @@ async function scrapeSantander(
       const unbilledCaptures = await interceptor.waitFor("santander-credit-card-unbilled", 10_000);
       if (unbilledCaptures.length > 0) {
         const unbilledMovements = normalizeSantanderUnbilledApiMovements(unbilledCaptures);
-        movements.push(...unbilledMovements);
+        cardMovements.push(...unbilledMovements);
         debugLog.push(`  CC API (unbilled): ${unbilledMovements.length} movement(s)`);
       } else {
         debugLog.push("  CC API (unbilled): no data, falling back to HTML extraction");
         const unbilled = await extractCreditCardMovements(page, "unbilled");
-        movements.push(...unbilled);
+        cardMovements.push(...unbilled);
         debugLog.push(`  TC por facturar: ${unbilled.length} movement(s)`);
       }
     }
@@ -500,19 +501,19 @@ async function scrapeSantander(
       const billedCaptures = await interceptor.waitFor("santander-credit-card-billed", 10_000);
       if (billedCaptures.length > 0) {
         const billedMovements = normalizeSantanderBilledApiMovements(billedCaptures);
-        movements.push(...billedMovements);
+        cardMovements.push(...billedMovements);
         debugLog.push(`  CC API (billed): ${billedMovements.length} movement(s)`);
       } else {
         debugLog.push("  CC API (billed): no data, falling back to HTML extraction");
         const billed = await extractCreditCardMovements(page, "billed");
-        movements.push(...billed);
+        cardMovements.push(...billed);
         debugLog.push(`  TC facturados: ${billed.length} movement(s)`);
       }
     }
   } else {
     debugLog.push("  Could not open credit card section.");
   }
-  movements = deduplicateMovements(movements);
+  cardMovements = deduplicateMovements(cardMovements);
 
   // 8. Balance
   let balance: number | undefined;
@@ -525,14 +526,17 @@ async function scrapeSantander(
     balance = await extractBalance(page);
   }
 
-  debugLog.push(`8. Extracted ${movements.length} movement(s)`);
-  progress(`Listo — ${movements.length} movimientos totales`);
+  const creditCards: CreditCardBalance[] | undefined =
+    cardMovements.length > 0 ? [{ label: "Tarjeta de Crédito Santander", movements: cardMovements }] : undefined;
+
+  debugLog.push(`8. Extracted ${movements.length} account + ${cardMovements.length} credit card movement(s)`);
+  progress(`Listo — ${movements.length + cardMovements.length} movimientos totales`);
   debugLog.push(balance !== undefined ? `9. Balance: $${balance.toLocaleString("es-CL")}` : "9. Balance not found");
 
   await doSave(page, "05-final");
   const ss = doScreenshots ? ((await page.screenshot({ encoding: "base64", fullPage: true })) as string) : undefined;
 
-  return { success: true, bank, accounts: [{ balance, movements }], screenshot: ss, debug: debugLog.join("\n") };
+  return { success: true, bank, accounts: [{ balance, movements }], creditCards, screenshot: ss, debug: debugLog.join("\n") };
 }
 
 // ─── Export ──────────────────────────────────────────────────────────
