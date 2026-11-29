@@ -481,6 +481,8 @@ async function scrapeBci(session: BrowserSession, options: ScraperOptions): Prom
   progress("Extrayendo datos de tarjeta de crédito...");
   debugLog.push("6. Navigating to credit cards...");
   const creditCards: CreditCardBalance[] = [];
+  const cardMovements: BankMovement[] = [];
+  let cardLabelsFound: string[] = [];
   if (await clickByTitle(page, "Tarjetas")) {
     await delay(3000);
     const cardLabels = await page.evaluate(() => {
@@ -489,13 +491,15 @@ async function scrapeBci(session: BrowserSession, options: ScraperOptions): Prom
       return Array.from((selects[0] as HTMLSelectElement).options).map((o) => o.textContent?.trim() || "");
     });
 
+    cardLabelsFound = cardLabels;
+
     if (cardLabels.length > 0 && await clickByTitle(page, "Mis movimientos")) {
       const tcFrame = await waitForFrame(page, IFRAME_PATTERNS.tcMovements, 15000);
       if (tcFrame) {
         await delay(3000);
         for (const { tab, billingType, source } of TC_COMBINATIONS) {
           const movements = await extractTCMovements(tcFrame, tab, billingType, source, debugLog);
-          allMovements.push(...movements);
+          cardMovements.push(...movements);
         }
       }
 
@@ -524,9 +528,19 @@ async function scrapeBci(session: BrowserSession, options: ScraperOptions): Prom
     }
   }
 
+  // The TC iframe shows the card selected by default (the first one in the selector),
+  // so its movements belong to the first card.
+  const dedupedCardMovements = deduplicateMovements(cardMovements);
+  if (dedupedCardMovements.length > 0) {
+    if (creditCards.length === 0) {
+      creditCards.push({ label: cardLabelsFound[0] || "Tarjeta de Crédito BCI" });
+    }
+    creditCards[0].movements = dedupedCardMovements;
+  }
+
   const deduplicated = deduplicateMovements(allMovements);
-  debugLog.push(`  Total: ${deduplicated.length} unique movements`);
-  progress(`Listo — ${deduplicated.length} movimientos totales`);
+  debugLog.push(`  Total: ${deduplicated.length} account + ${dedupedCardMovements.length} TC movements`);
+  progress(`Listo — ${deduplicated.length + dedupedCardMovements.length} movimientos totales`);
   await doSave(page, "06-final");
   const ss = doScreenshots ? (await page.screenshot({ encoding: "base64" })) as string : undefined;
 
