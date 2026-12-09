@@ -65,35 +65,80 @@ async function screenshotIfEnabled(page: Page, name: string, enabled: boolean, d
 
 // ─── Modal dismissal ─────────────────────────────────────────────
 
-async function dismissModalMessage(page: Page): Promise<void> {
-  try {
-    const modalVisible = await page.evaluate(() => {
-      const modal = document.querySelector("#modal-message");
-      if (!modal) return false;
-      const style = getComputedStyle(modal);
-      return style.display !== "none" && style.visibility !== "hidden" && modal.classList.toString().includes("show");
+async function isModalMessageVisible(page: Page): Promise<boolean> {
+  return page.evaluate(() => {
+    const modal = document.querySelector<HTMLElement>("#modal-message");
+    if (!modal) return false;
+    // The "show" class lives on the overlay child (ModalMessage_overlay + ModalMessage_show),
+    // not on #modal-message itself, so check the whole subtree.
+    const candidates = [modal, ...Array.from(modal.querySelectorAll<HTMLElement>("*"))];
+    return candidates.some(el => {
+      const cls = typeof el.className === "string" ? el.className : "";
+      if (!/show/i.test(cls)) return false;
+      const style = getComputedStyle(el);
+      return style.display !== "none" && style.visibility !== "hidden";
     });
-    if (!modalVisible) return;
+  }).catch(() => false);
+}
+
+async function forceHideModalMessage(page: Page): Promise<void> {
+  await page.evaluate(() => {
+    const modal = document.querySelector<HTMLElement>("#modal-message");
+    if (modal) modal.style.display = "none";
+    for (const el of Array.from(document.querySelectorAll<HTMLElement>('[class*="ModalMessage_overlay"]'))) {
+      el.style.display = "none";
+      el.style.pointerEvents = "none";
+    }
+  }).catch(() => {});
+}
+
+/**
+ * Closes the #modal-message overlay (marketing/info modals). In headless/API
+ * environments it can show up a few seconds after the dashboard loads, so we
+ * wait briefly for it before giving up.
+ */
+async function dismissModalMessage(page: Page, waitMs = 3000): Promise<void> {
+  try {
+    const deadline = Date.now() + waitMs;
+    let visible = await isModalMessageVisible(page);
+    while (!visible && Date.now() < deadline) {
+      await delay(500);
+      visible = await isModalMessageVisible(page);
+    }
+    if (!visible) return;
 
     for (const label of [/aceptar/i, /cerrar/i, /entendido/i, /cancelar/i, /ahora no/i, /más tarde/i, /no gracias/i, /omitir/i, /continuar/i]) {
-      const btn = page.locator("#modal-message").getByRole("button", { name: label });
+      const btn = page.locator("#modal-message").getByRole("button", { name: label }).first();
       if (await btn.isVisible({ timeout: 500 }).catch(() => false)) {
-        await btn.click();
+        await btn.click({ timeout: 3000 }).catch(() => {});
         await delay(500);
-        return;
+        if (!(await isModalMessageVisible(page))) return;
       }
     }
 
-    // Force-close if no button matched
-    await page.evaluate(() => {
-      const modal = document.querySelector("#modal-message") as HTMLElement | null;
-      if (modal) modal.style.display = "none";
-      for (const el of Array.from(document.querySelectorAll<HTMLElement>('[class*="ModalMessage_overlay"]'))) {
-        el.style.display = "none";
-      }
-    });
+    // Force-close if no button matched or the click did not close it
+    await forceHideModalMessage(page);
     await delay(300);
   } catch { /* best effort */ }
+}
+
+/** Click that survives the ModalMessage overlay intercepting pointer events. */
+async function clickPastOverlays(page: Page, locator: ReturnType<Page["locator"]>): Promise<boolean> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      await locator.click({ timeout: 8000 });
+      return true;
+    } catch {
+      await dismissModalMessage(page, 0);
+      await forceHideModalMessage(page);
+    }
+  }
+  try {
+    await locator.click({ timeout: 5000, force: true });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 // ─── Login ───────────────────────────────────────────────────────
@@ -254,10 +299,11 @@ async function scrapeAccountMovements(page: Page, debugLog: string[], doScreensh
   let navigated = false;
 
   if (await ccLink.isVisible({ timeout: 5000 }).catch(() => false)) {
-    await ccLink.click();
-    await page.waitForLoadState("networkidle").catch(() => {});
-    await delay(3000);
-    navigated = true;
+    if (await clickPastOverlays(page, ccLink)) {
+      await page.waitForLoadState("networkidle").catch(() => {});
+      await delay(3000);
+      navigated = true;
+    }
   }
 
   if (!navigated) {
@@ -265,22 +311,29 @@ async function scrapeAccountMovements(page: Page, debugLog: string[], doScreensh
     for (const text of ["cartola", "últimos movimientos", "movimientos"]) {
       const link = page.locator("a, button, [role='tab']").filter({ hasText: new RegExp(text, "i") }).first();
       if (await link.isVisible({ timeout: 2000 }).catch(() => false)) {
-        try {
-          await link.click();
+        if (await clickPastOverlays(page, link)) {
           await delay(4000);
           navigated = true;
           break;
-        } catch { /* try next */ }
+        }
       }
     }
   }
 
   if (!navigated) {
-    // Try clicking any account-like element
-    const acctEl = page.locator("a, div, button").filter({ hasText: /cuenta corriente|cuenta vista/i }).first();
+    // Try clicking an account-like element. Prefer real links/buttons; for divs
+    // take the innermost match (.last()) so we don't click a large container
+    // such as the bottom navigation bar.
+    const acctPattern = /cuenta corriente|cuenta vista/i;
+    const acctEl = page.locator("a, button, [role='link'], [role='button']").filter({ hasText: acctPattern }).first()
+      .or(page.locator("div").filter({ hasText: acctPattern }).last())
+      .first();
     if (await acctEl.isVisible({ timeout: 3000 }).catch(() => false)) {
-      await acctEl.click();
-      await delay(4000);
+      if (await clickPastOverlays(page, acctEl)) {
+        await delay(4000);
+      } else {
+        debugLog.push("  [Cuenta] Could not click account element, extracting from current page");
+      }
     }
   }
 
@@ -429,7 +482,7 @@ async function paginateAccountMovements(page: Page, debugLog: string[]): Promise
       if (await btn.isVisible({ timeout: 1000 }).catch(() => false)) {
         const disabled = await btn.isDisabled().catch(() => true);
         if (!disabled) {
-          await btn.click();
+          if (!(await clickPastOverlays(page, btn))) break;
           await delay(2500);
           clicked = true;
           debugLog.push(`  Pagination: loaded page ${i + 2}`);
@@ -471,7 +524,10 @@ async function scrapeCreditCard(page: Page, debugLog: string[], doScreenshots: b
     return { movements: [], creditCard };
   }
 
-  await cmrLink.click();
+  if (!(await clickPastOverlays(page, cmrLink))) {
+    debugLog.push("  [CMR] Could not click CMR card");
+    return { movements: [], creditCard };
+  }
   await page.waitForLoadState("networkidle").catch(() => {});
   await delay(5000);
   await screenshotIfEnabled(page, "06-cmr-card", doScreenshots, debugLog);
