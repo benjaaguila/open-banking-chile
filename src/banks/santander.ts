@@ -256,10 +256,23 @@ const SIDEBAR = {
   maxX: 300,
 };
 
+/** Legacy login: RUT and password in the same form, inside iframe#login-frame */
 const LOGIN_SELECTORS = {
   rutSelectors: ["#rut"],
   passwordSelectors: ["#pass"],
   rutFormat: "clean" as const,
+};
+
+/**
+ * Current login (mibanco.santander.cl/stc/login): full page, two steps.
+ * Step 1: #user + "Continuar". Step 2: #password + "Ingresar".
+ * Both buttons stay disabled until the field has a value.
+ */
+const TWO_STEP_LOGIN = {
+  rutSelector: "#user",
+  passwordSelector: "#password",
+  continueText: "continuar",
+  submitText: "ingresar",
 };
 
 const TWO_FACTOR_CONFIG = {
@@ -277,6 +290,70 @@ type MovementAccount = { index: number; label: string };
 async function getLoginFrame(page: Page): Promise<Frame | null> {
   const handle = await page.$("iframe#login-frame");
   return handle ? await handle.contentFrame() : null;
+}
+
+type LoginForm =
+  | { kind: "two-step" }
+  | { kind: "legacy"; ctx: Page | Frame };
+
+/** Waits until either the current two-step login page or the legacy iframe form is ready. */
+async function waitForLoginForm(page: Page, timeoutMs = 20000): Promise<LoginForm | null> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await page.$(TWO_STEP_LOGIN.rutSelector).catch(() => null)) return { kind: "two-step" };
+
+    const frame = await getLoginFrame(page).catch(() => null);
+    const legacyCtx = frame || page;
+    const legacyRut = await legacyCtx.$("#rut").catch(() => null);
+    const legacyPass = await legacyCtx.$("#pass").catch(() => null);
+    if (legacyRut && legacyPass) return { kind: "legacy", ctx: legacyCtx };
+
+    await delay(500);
+  }
+  return null;
+}
+
+/** Clicks the first enabled button whose text matches, waiting for it to become enabled. */
+async function clickEnabledButton(page: Page, text: string, timeoutMs = 10000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const clicked = await page.evaluate((target: string) => {
+      const buttons = Array.from(document.querySelectorAll("button"));
+      const btn = buttons.find((b) => (b as HTMLElement).innerText?.trim().toLowerCase() === target);
+      if (!btn || (btn as HTMLButtonElement).disabled || btn.getAttribute("aria-disabled") === "true") return false;
+      (btn as HTMLElement).click();
+      return true;
+    }, text).catch(() => false);
+    if (clicked) return true;
+    await delay(300);
+  }
+  return false;
+}
+
+async function typeInto(page: Page, selector: string, value: string): Promise<boolean> {
+  const el = await page.$(selector);
+  if (!el) return false;
+  await el.click({ clickCount: 3 });
+  await el.type(value, { delay: 50 });
+  return true;
+}
+
+/** Returns true if any login form (current or legacy) is still on screen. */
+async function isLoginFormVisible(page: Page): Promise<boolean> {
+  try {
+    const visible = await page.evaluate((sels: string[]) =>
+      sels.some((sel) => {
+        const el = document.querySelector(sel) as HTMLElement | null;
+        return !!el && el.offsetParent !== null;
+      }), [TWO_STEP_LOGIN.rutSelector, TWO_STEP_LOGIN.passwordSelector]);
+    if (visible) return true;
+  } catch { /* navigation in progress */ }
+  // Use Puppeteer's frame API (not page.evaluate) to bypass cross-origin restrictions
+  try {
+    const frame = await getLoginFrame(page);
+    if (frame && (await frame.$("#rut")) !== null) return true;
+  } catch { /* frame detached — login likely succeeded */ }
+  return false;
 }
 
 async function listMovementAccounts(page: Page): Promise<MovementAccount[]> {
@@ -456,46 +533,71 @@ async function scrapeSantander(
     return { success: false, bank, accounts: [], error: "No se encontró el botón de ingreso.", screenshot: ss as string, debug: debugLog.join("\n") };
   }
 
-  await delay(3500);
+  const loginForm = await waitForLoginForm(page);
   await doSave(page, "02-login");
-
-  // Detect login iframe
-  const loginFrame = await getLoginFrame(page);
-  const ctx = loginFrame || page;
-  if (loginFrame) {
-    debugLog.push("  Login iframe detectado.");
-  }
-
-  // Wait for login inputs
-  try {
-    await ctx.waitForSelector("#rut", { timeout: 15000 });
-    await ctx.waitForSelector("#pass", { timeout: 15000 });
-  } catch {
+  if (!loginForm) {
     const ss = await page.screenshot({ encoding: "base64" });
-    return { success: false, bank, accounts: [], error: "No cargaron los campos de login (#rut/#pass).", screenshot: ss as string, debug: debugLog.join("\n") };
+    return { success: false, bank, accounts: [], error: "No cargaron los campos de login (RUT/clave).", screenshot: ss as string, debug: debugLog.join("\n") };
   }
 
-  // 3-5. Login
-  debugLog.push("3. Filling RUT...");
-  progress("Ingresando RUT...");
-  const rutOk = await fillRut(ctx, rut, LOGIN_SELECTORS);
-  if (!rutOk) {
+  const fail = async (error: string): Promise<ScrapeResult> => {
     const ss = await page.screenshot({ encoding: "base64" });
-    return { success: false, bank, accounts: [], error: "No se encontró campo de RUT.", screenshot: ss as string, debug: debugLog.join("\n") };
-  }
-  await delay(3500);
+    return { success: false, bank, accounts: [], error, screenshot: ss as string, debug: debugLog.join("\n") };
+  };
 
-  debugLog.push("4. Filling password...");
-  const passOk = await fillPassword(ctx, password, LOGIN_SELECTORS);
-  if (!passOk) {
-    const ss = await page.screenshot({ encoding: "base64" });
-    return { success: false, bank, accounts: [], error: "No se encontró campo de clave.", screenshot: ss as string, debug: debugLog.join("\n") };
-  }
-  await delay(700);
+  if (loginForm.kind === "two-step") {
+    debugLog.push("  Login en dos pasos detectado.");
 
-  debugLog.push("5. Submitting login...");
-  progress("Iniciando sesión...");
-  await clickSubmit(ctx, page, LOGIN_SELECTORS);
+    // 3. RUT + Continuar
+    debugLog.push("3. Filling RUT...");
+    progress("Ingresando RUT...");
+    if (!(await typeInto(page, TWO_STEP_LOGIN.rutSelector, rut.replace(/[.\-\s]/g, "")))) {
+      return fail("No se encontró campo de RUT.");
+    }
+    await delay(500);
+    if (!(await clickEnabledButton(page, TWO_STEP_LOGIN.continueText))) {
+      return fail("El botón Continuar no se habilitó tras ingresar el RUT.");
+    }
+
+    // 4. Clave Digital
+    debugLog.push("4. Filling password...");
+    try {
+      await page.waitForSelector(TWO_STEP_LOGIN.passwordSelector, { visible: true, timeout: 15000 });
+    } catch {
+      const loginError = await detectLoginError(page);
+      return fail(loginError ? `Error del banco: ${loginError}` : "No apareció el campo de Clave Digital tras ingresar el RUT.");
+    }
+    await doSave(page, "02b-password");
+    if (!(await typeInto(page, TWO_STEP_LOGIN.passwordSelector, password))) {
+      return fail("No se encontró campo de clave.");
+    }
+    await delay(500);
+
+    // 5. Ingresar
+    debugLog.push("5. Submitting login...");
+    progress("Iniciando sesión...");
+    if (!(await clickEnabledButton(page, TWO_STEP_LOGIN.submitText))) {
+      return fail("El botón Ingresar no se habilitó tras ingresar la clave.");
+    }
+  } else {
+    const ctx = loginForm.ctx;
+    if (ctx !== page) debugLog.push("  Login iframe detectado.");
+
+    // 3-5. Legacy login
+    debugLog.push("3. Filling RUT...");
+    progress("Ingresando RUT...");
+    if (!(await fillRut(ctx, rut, LOGIN_SELECTORS))) return fail("No se encontró campo de RUT.");
+    await delay(3500);
+
+    debugLog.push("4. Filling password...");
+    if (!(await fillPassword(ctx, password, LOGIN_SELECTORS))) return fail("No se encontró campo de clave.");
+    await delay(700);
+
+    debugLog.push("5. Submitting login...");
+    progress("Iniciando sesión...");
+    await clickSubmit(ctx, page, LOGIN_SELECTORS);
+  }
+
   await delay(7000);
   await doSave(page, "03-post-login");
 
@@ -516,18 +618,9 @@ async function scrapeSantander(
     return { success: false, bank, accounts: [], error: `Error del banco: ${loginError}`, screenshot: ss as string, debug: debugLog.join("\n") };
   }
 
-  // If login iframe is still visible with login fields, login didn't complete
-  // Use Puppeteer's frame API (not page.evaluate) to bypass cross-origin restrictions
-  try {
-    const freshFrame = await getLoginFrame(page);
-    if (freshFrame) {
-      const rutField = await freshFrame.$("#rut");
-      if (rutField !== null) {
-        const ss = await page.screenshot({ encoding: "base64" });
-        return { success: false, bank, accounts: [], error: "Login fallido: formulario de acceso sigue visible tras el intento.", screenshot: ss as string, debug: debugLog.join("\n") };
-      }
-    }
-  } catch { /* frame detached — login likely succeeded */ }
+  if (await isLoginFormVisible(page)) {
+    return fail("Login fallido: formulario de acceso sigue visible tras el intento.");
+  }
 
   debugLog.push("6. Login OK.");
   progress("Sesión iniciada correctamente");
