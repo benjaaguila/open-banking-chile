@@ -104,64 +104,70 @@ async function login(page: Page, rut: string, password: string, debugLog: string
   await page.goto(BANK_URL, { waitUntil: "networkidle" });
   await delay(2000);
 
-  // Dismiss banners/popups
+  // Dismiss cookie banner ("Entendido") — it can overlap the login drawer
   try {
-    const acceptBtn = page.locator('button, a').filter({ hasText: /^(Aceptar|Entendido|Continuar)$/i }).first();
+    const acceptBtn = page.locator("button").filter({ hasText: /^(Aceptar|Entendido|Continuar)$/i }).first();
     if (await acceptBtn.isVisible({ timeout: 2000 }).catch(() => false)) await acceptBtn.click();
   } catch { /* no banner */ }
   await screenshotIfEnabled(page, "01-homepage", doScreenshots, debugLog);
 
-  // Click "Mi cuenta" (triggers navigation)
-  debugLog.push("2. Clicking 'Mi cuenta'...");
+  // Open the login drawer ("Mi Cuenta" button in the header)
+  debugLog.push("2. Opening login drawer ('Mi Cuenta')...");
   progress("Ingresando a Mi cuenta...");
+  const rutInput = page.locator("input#document, input[name='document']").first();
+  const pwdInput = page.locator("input#pass, input[name='pass']").first();
   try {
-    await page.locator('a, button').filter({ hasText: "Mi cuenta" }).first().click({ timeout: 5000 });
-  } catch { /* may cause navigation context change */ }
-  await page.waitForLoadState("networkidle").catch(() => {});
-  await delay(3000);
+    await page.getByRole("button", { name: /^mi cuenta$/i })
+      .or(page.getByRole("link", { name: /^mi cuenta$/i }))
+      .first()
+      .click({ timeout: 10000 });
+    await rutInput.waitFor({ state: "visible", timeout: 10000 });
+  } catch {
+    const ss = (await page.screenshot()).toString("base64");
+    return { success: false, error: "No se pudo abrir el formulario de login (botón 'Mi Cuenta')", screenshot: ss };
+  }
   await screenshotIfEnabled(page, "02-login-form", doScreenshots, debugLog);
 
-  // Fill RUT
+  // Fill RUT — the input applies its own mask (12345678-9), so type raw digits + DV
   debugLog.push("3. Filling RUT...");
   progress("Ingresando RUT...");
-  const rutInput = page.getByRole("textbox", { name: "RUT", exact: true })
-    .or(page.locator('input[name*="rut"], input[id*="rut"], input[placeholder*="RUT"]').first());
+  const cleanRut = rut.replace(/[^0-9kK]/g, "");
   try {
-    await rutInput.fill(rut, { timeout: 10000 });
+    await rutInput.click();
+    await rutInput.fill("");
+    await rutInput.pressSequentially(cleanRut, { delay: 50 });
   } catch {
     const ss = (await page.screenshot()).toString("base64");
     return { success: false, error: "No se encontró campo de RUT", screenshot: ss };
   }
-  await delay(1000);
+  await delay(300);
 
-  // Advance to password step (Falabella uses two-step modal)
-  await page.keyboard.press("Enter");
-  debugLog.push("  Pressed Enter to advance to password step");
-  await delay(2000);
-
-  // Fill password
+  // Fill password (same drawer, single step)
   debugLog.push("4. Filling password...");
   progress("Ingresando clave...");
-  const pwdInput = page.locator('input[type="password"]').first()
-    .or(page.getByRole("textbox", { name: /[Cc]lave/ }).first());
   try {
-    await pwdInput.fill(password, { timeout: 10000 });
+    await pwdInput.click();
+    await pwdInput.pressSequentially(password, { delay: 50 });
   } catch {
     const ss = (await page.screenshot()).toString("base64");
     return { success: false, error: "No se encontró campo de clave", screenshot: ss };
   }
-  await delay(500);
+  await delay(300);
 
-  // Submit login
+  // Submit — "Ingresar" stays disabled until both fields are valid
   debugLog.push("5. Submitting login...");
   progress("Iniciando sesión...");
-  // Try clicking submit button, fallback to Enter
-  const submitBtn = page.locator('button[type="submit"], input[type="submit"]').first()
-    .or(page.getByRole("button", { name: /ingresar|entrar|btn-md/i }).first());
+  const submitBtn = page.locator("form:has(input#pass) button[type='submit']")
+    .or(page.getByRole("button", { name: /^ingresar$/i }))
+    .first();
   try {
-    await submitBtn.click({ timeout: 3000 });
+    await submitBtn.click({ timeout: 5000 });
   } catch {
-    await page.keyboard.press("Enter");
+    if (!(await submitBtn.isEnabled().catch(() => false))) {
+      const ss = (await page.screenshot()).toString("base64");
+      return { success: false, error: "El botón 'Ingresar' no se habilitó: revisa el formato del RUT y la clave (6 dígitos)", screenshot: ss };
+    }
+    await pwdInput.press("Enter");
   }
 
   await page.waitForLoadState("networkidle").catch(() => {});
